@@ -24,6 +24,161 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Prepare Project Files if Missing
+        run: |
+          mkdir -p www
+          if [ ! -f package.json ]; then
+            cat << 'EOF' > package.json
+{
+  "name": "gemini-lens",
+  "version": "1.0.0",
+  "description": "Gemini 3.5 Flash-Lite AI Camera Scanner",
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/camera": "^6.1.2",
+    "@capacitor/core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}
+EOF
+          fi
+
+          if [ ! -f capacitor.config.json ]; then
+            cat << 'EOF' > capacitor.config.json
+{
+  "appId": "com.geminilens.scanner",
+  "appName": "Gemini Lens",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true
+  }
+}
+EOF
+          fi
+
+          if [ ! -f www/index.html ]; then
+            cat << 'EOF' > www/index.html
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Gemini Lens</title>
+  <style>
+    body { font-family: sans-serif; background: #0b0f19; color: #f8fafc; padding: 20px; }
+    .card { background: #151c2c; border: 1px solid #283548; border-radius: 16px; padding: 20px; max-width: 420px; margin: 20px auto; }
+    input, select, button { width: 100%; padding: 12px; margin-top: 10px; border-radius: 10px; border: 1px solid #283548; background: #0b0f19; color: #fff; font-size: 14px; }
+    button { background: #3b82f6; border: none; font-weight: bold; cursor: pointer; }
+    #result { white-space: pre-wrap; margin-top: 16px; background: #0b0f19; padding: 14px; border-radius: 12px; display: none; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <input type="file" id="camInput" accept="image/*" capture="environment" style="display:none" />
+  <div class="card">
+    <h2>Gemini Lens (3.5 Flash-Lite)</h2>
+    <input type="password" id="apiKey" placeholder="API 키 입력 (AQ... 또는 AIzaSy...)" />
+    <select id="mode">
+      <option value="auto">자동 판별 (문제 풀이 + 사물/글자 설명)</option>
+      <option value="solve">문제 풀이 전용</option>
+      <option value="explain">사물/텍스트 식별</option>
+    </select>
+    <button id="camBtn">카메라 권한 허용 및 촬영</button>
+    <button id="skipCropBtn" style="background:#334155; display:none;">원본 그대로 바로 질문</button>
+    <canvas id="canvas" style="display:none; width:100%; margin-top:12px; border-radius:10px;"></canvas>
+    <div id="result"></div>
+  </div>
+  <script>
+    const MODEL = "gemini-3.5-flash-lite";
+    const apiKeyEl = document.getElementById("apiKey");
+    const modeEl = document.getElementById("mode");
+    const camInput = document.getElementById("camInput");
+    const skipBtn = document.getElementById("skipCropBtn");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const resultEl = document.getElementById("result");
+    let currentDataUrl = "";
+
+    apiKeyEl.value = localStorage.getItem("gl_key") || "";
+
+    document.getElementById("camBtn").onclick = async () => {
+      const k = apiKeyEl.value.trim();
+      if (!k) return alert("API 키를 입력하세요.");
+      localStorage.setItem("gl_key", k);
+      const capCam = window.Capacitor?.Plugins?.Camera;
+      if (capCam) {
+        try {
+          await capCam.requestPermissions({ permissions: ["camera"] });
+          const p = await capCam.getPhoto({ quality: 88, resultType: "dataUrl", source: "CAMERA", saveToGallery: false });
+          if (p?.dataUrl) showPreviewAndAsk(p.dataUrl);
+          return;
+        } catch (e) { if (!String(e).includes("cancel")) alert("카메라 오류: " + e); return; }
+      }
+      camInput.value = "";
+      camInput.click();
+    };
+
+    camInput.onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = (ev) => showPreviewAndAsk(ev.target.result);
+      r.readAsDataURL(f);
+    };
+
+    function showPreviewAndAsk(dataUrl) {
+      currentDataUrl = dataUrl;
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.style.display = "block";
+        skipBtn.style.display = "block";
+        askGemini(canvas.toDataURL("image/jpeg", 0.88));
+      };
+      img.src = dataUrl;
+    }
+
+    skipBtn.onclick = () => { if (currentDataUrl) askGemini(currentDataUrl); };
+
+    async function askGemini(dataUrl) {
+      const key = apiKeyEl.value.trim();
+      const base64 = dataUrl.split(",")[1];
+      resultEl.style.display = "block";
+      resultEl.textContent = "Gemini 3.5 Flash-Lite 분석 중...";
+      const prompt = modeEl.value === "solve"
+        ? "이미지 속 문제의 핵심 풀이와 최종 정답을 한국어로 알려줘."
+        : modeEl.value === "explain"
+        ? "이미지에 찍힌 사물이나 글자가 무엇인지 한국어로 쉽게 설명해줘."
+        : "문제면 풀이와 정답을, 사물이나 글자면 무엇인지 핵심을 한국어로 설명해줘.";
+      const url = key.startsWith("AQ.")
+        ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${MODEL}:generateContent?key=${encodeURIComponent(key)}`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(key)}`;
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }, { inline_data: { mime_type: "image/jpeg", data: base64 } }] }]
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || res.status);
+        resultEl.textContent = data.candidates?.[0]?.content?.parts?.map(p => p.text).join("") || "응답 없음";
+      } catch (err) {
+        resultEl.textContent = "오류: " + err.message;
+      }
+    }
+  </script>
+</body>
+</html>
+EOF
+          fi
+
       - name: Install Capacitor & Camera Plugin
         run: npm install
 
@@ -36,14 +191,16 @@ jobs:
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />|' "$MANIFEST"
-          
-          for dir in android/app/src/main/res/mipmap-*; do
-            if [ -d "$dir" ]; then
-              cp icon.png "$dir/ic_launcher.png"
-              cp icon.png "$dir/ic_launcher_round.png"
-              cp icon.png "$dir/ic_launcher_foreground.png"
-            fi
-          done
+
+          if [ -f icon.png ]; then
+            for dir in android/app/src/main/res/mipmap-*; do
+              if [ -d "$dir" ]; then
+                cp icon.png "$dir/ic_launcher.png"
+                cp icon.png "$dir/ic_launcher_round.png"
+                cp icon.png "$dir/ic_launcher_foreground.png"
+              fi
+            done
+          fi
 
       - name: Build Debug APK
         run: |
